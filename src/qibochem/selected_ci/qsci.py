@@ -9,10 +9,15 @@ from typing import Any
 
 import numpy as np
 import scipy.linalg
+import scipy.sparse.linalg
 from openfermion import QubitOperator, count_qubits
 from qibo import gates, get_backend
 
 DEFAULT_HERMITICITY_TOL = 1e-10
+# Max. number of elements in the temporary arrays used to project the Hamiltonian
+PROJECTION_BLOCK = 2**22
+# Subspace dimension from which the iterative sparse eigensolver is used
+SPARSE_SOLVER_MIN_DIM = 1000
 
 
 @dataclass(frozen=True)
@@ -219,18 +224,24 @@ class QSCI:
             self.qubit_hamiltonian, selected
         )
 
-        n_roots = (
-            len(selected)
-            if self.config.n_roots is None
-            else min(self.config.n_roots, len(selected))
-        )
-        if n_roots < len(selected):
+        dim = len(selected)
+        n_roots = dim if self.config.n_roots is None else min(self.config.n_roots, dim)
+        if n_roots == 1 and dim >= SPARSE_SOLVER_MIN_DIM:
+            # Ground state of a large subspace: iterative solver on the sparse matrix.
+            # Not used for more roots, as it can miss degenerate eigenvalues.
+            eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
+                projected_hamiltonian,
+                k=1,
+                which="SA",
+                v0=np.random.default_rng(0).random(dim),  # Deterministic start
+            )
+        elif n_roots < dim:
             # Faster than a full diagonalization when only a few roots are needed
             eigenvalues, eigenvectors = scipy.linalg.eigh(
-                projected_hamiltonian, subset_by_index=(0, n_roots - 1)
+                projected_hamiltonian.toarray(), subset_by_index=(0, n_roots - 1)
             )
         else:
-            eigenvalues, eigenvectors = np.linalg.eigh(projected_hamiltonian)
+            eigenvalues, eigenvectors = np.linalg.eigh(projected_hamiltonian.toarray())
         energies = np.real_if_close(eigenvalues[:n_roots])
         root_vectors = eigenvectors[:, :n_roots]
 
@@ -350,36 +361,15 @@ def _select_top_r(counts: dict[str, int], r: int) -> list[str]:
 
 def _project_hamiltonian_subspace(
     qubit_hamiltonian: QubitOperator, basis_bitstrings: list[str]
-) -> np.ndarray:
-    dim = len(basis_bitstrings)
-    matrix = np.zeros((dim, dim), dtype=complex)
-    # Reversed, so that bit `q` of each integer corresponds to qubit `q`
-    kets = [int(bitstring[::-1], 2) for bitstring in basis_bitstrings]
-    basis_index = {ket: idx for idx, ket in enumerate(kets)}
-
-    # Group the Pauli terms by the bits they flip, so that each connected determinant
-    # is looked up only once per ket, instead of once per Pauli term.
-    terms_by_flip = defaultdict(list)
-    for pauli_term, coeff in qubit_hamiltonian.terms.items():
-        flip, sign, phase = _pauli_term_masks(pauli_term)
-        terms_by_flip[flip].append((sign, coeff * phase))
-
-    for col, ket in enumerate(kets):
-        for flip, terms in terms_by_flip.items():
-            row = basis_index.get(ket ^ flip)
-            if row is not None:
-                matrix[row, col] = sum(
-                    -coeff if (ket & sign).bit_count() % 2 else coeff
-                    for sign, coeff in terms
-                )
-
-    hermitian_deviation = (
-        np.max(np.abs(matrix - matrix.conj().T)) if matrix.size else 0.0
-    )
-    if hermitian_deviation > DEFAULT_HERMITICITY_TOL:
+) -> scipy.sparse.csr_array:
+    # A QubitOperator is Hermitian iff all of its coefficients are real
+    if any(
+        abs(coeff.imag) > DEFAULT_HERMITICITY_TOL
+        for coeff in qubit_hamiltonian.terms.values()
+    ):
         warnings.warn(
             (
-                "Projected Hamiltonian is not Hermitian within tolerance "
+                "Hamiltonian is not Hermitian within tolerance "
                 f"({DEFAULT_HERMITICITY_TOL:.1e}); "
                 "symmetrizing before diagonalization."
             ),
@@ -387,8 +377,45 @@ def _project_hamiltonian_subspace(
             stacklevel=2,
         )
 
-    matrix = 0.5 * (matrix + matrix.conj().T)
-    if np.allclose(matrix.imag, 0.0, atol=1e-12):
+    # Group the Pauli terms by the bits they flip, so that each connected determinant
+    # is looked up only once per ket, instead of once per Pauli term.
+    terms_by_flip = defaultdict(list)
+    for pauli_term, coeff in qubit_hamiltonian.terms.items():
+        flip, sign, phase = _pauli_term_masks(pauli_term)
+        terms_by_flip[flip].append((sign, coeff.real * phase))
+
+    dim = len(basis_bitstrings)
+    # Reversed, so that bit `q` of each integer corresponds to qubit `q`
+    kets = np.array(
+        [int(bitstring[::-1], 2) for bitstring in basis_bitstrings],
+        dtype=np.uint64 if len(basis_bitstrings[0]) <= 64 else object,
+    )
+    order = np.argsort(kets)
+    sorted_kets = kets[order]
+
+    rows, cols, values = [order[:0]], [order[:0]], [np.zeros(0, dtype=complex)]
+    for flip, terms in terms_by_flip.items():
+        # Locate the connected determinants of all kets in the (sorted) basis
+        bras = kets ^ flip
+        position = np.searchsorted(sorted_kets, bras)
+        position[position == dim] = 0
+        col = np.flatnonzero(sorted_kets[position] == bras)
+        if not col.size:
+            continue
+        signs = np.array([sign for sign, _ in terms], dtype=kets.dtype)
+        coeffs = np.array([coeff for _, coeff in terms])
+        # Split into blocks to limit the memory used by the (kets, terms) sign array
+        for block in np.array_split(col, 1 + col.size * signs.size // PROJECTION_BLOCK):
+            parity = (np.bitwise_count(kets[block, None] & signs) & 1).astype(float)
+            values.append((1.0 - 2.0 * parity) @ coeffs)
+        rows.append(order[position[col]])
+        cols.append(col)
+
+    matrix = scipy.sparse.csr_array(
+        (np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(dim, dim),
+    )
+    if np.allclose(matrix.data.imag, 0.0, atol=1e-12):
         matrix = matrix.real
     return matrix
 

@@ -60,7 +60,7 @@ def test_projected_matrix_is_hermitian():
     hamiltonian = _test_hamiltonian()
     basis = ["00", "11", "01"]
 
-    projected = _project_hamiltonian_subspace(hamiltonian, basis)
+    projected = _project_hamiltonian_subspace(hamiltonian, basis).toarray()
     assert np.allclose(projected, projected.conj().T)
 
 
@@ -68,7 +68,7 @@ def test_projected_matrix_warns_for_nonhermitian_input_and_symmetrizes():
     hamiltonian = (1.0 + 1.0j) * QubitOperator("X0")
 
     with pytest.warns(UserWarning, match="not Hermitian"):
-        projected = _project_hamiltonian_subspace(hamiltonian, ["0", "1"])
+        projected = _project_hamiltonian_subspace(hamiltonian, ["0", "1"]).toarray()
 
     assert np.allclose(projected, projected.conj().T)
     assert np.allclose(projected, np.array([[0.0, 1.0], [1.0, 0.0]]))
@@ -356,8 +356,36 @@ def test_projected_matrix_matches_full_matrix():
     )
     basis = [f"{i:03b}" for i in range(8)]
 
-    projected = _project_hamiltonian_subspace(hamiltonian, basis)
+    projected = _project_hamiltonian_subspace(hamiltonian, basis).toarray()
     assert np.allclose(projected, get_sparse_operator(hamiltonian, 3).toarray())
+
+
+def test_projected_matrix_more_than_64_qubits():
+    hamiltonian = (
+        QubitOperator("Z0") + 0.5 * QubitOperator("X64") + 0.25 * QubitOperator("Z64")
+    )
+    basis = ["0" * 65, "0" * 64 + "1"]
+
+    projected = _project_hamiltonian_subspace(hamiltonian, basis).toarray()
+    assert np.allclose(projected, [[1.25, 0.5], [0.5, 0.75]])
+
+
+def test_qsci_large_subspace_ground_state_uses_sparse_solver():
+    n_qubits = 10
+    hamiltonian = QubitOperator()
+    for qubit in range(n_qubits):
+        hamiltonian += -0.7 * QubitOperator(f"X{qubit}")
+    for qubit in range(n_qubits - 1):
+        hamiltonian += -1.0 * QubitOperator(f"Z{qubit} Z{qubit + 1}")
+    samples = [f"{i:0{n_qubits}b}" for i in range(2**n_qubits)]
+
+    runner = QSCI(hamiltonian, n_qubits, config=QSCIConfig(r=len(samples), n_roots=1))
+    result = runner.run_from_samples(samples)
+
+    assert result.eigenvectors.shape == (2**n_qubits, 1)
+    assert result.gs_energy == pytest.approx(
+        _exact_ground_energy(hamiltonian, n_qubits)
+    )
 
 
 def test_degenerate_groups_single_root_returns_empty_list():
