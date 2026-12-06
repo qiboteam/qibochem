@@ -370,7 +370,8 @@ def test_projected_matrix_more_than_64_qubits():
     assert np.allclose(projected, [[1.25, 0.5], [0.5, 0.75]])
 
 
-def test_qsci_large_subspace_ground_state_uses_sparse_solver():
+@pytest.mark.parametrize("n_roots", [1, 3])
+def test_qsci_large_subspace_few_roots_uses_sparse_solver(n_roots):
     n_qubits = 10
     hamiltonian = QubitOperator()
     for qubit in range(n_qubits):
@@ -379,12 +380,12 @@ def test_qsci_large_subspace_ground_state_uses_sparse_solver():
         hamiltonian += -1.0 * QubitOperator(f"Z{qubit} Z{qubit + 1}")
     samples = [f"{i:0{n_qubits}b}" for i in range(2**n_qubits)]
 
-    runner = QSCI(hamiltonian, n_qubits, config=QSCIConfig(r=len(samples), n_roots=1))
-    result = runner.run_from_samples(samples)
+    config = QSCIConfig(r=len(samples), n_roots=n_roots)
+    result = QSCI(hamiltonian, n_qubits, config=config).run_from_samples(samples)
 
-    assert result.eigenvectors.shape == (2**n_qubits, 1)
-    assert result.gs_energy == pytest.approx(
-        _exact_ground_energy(hamiltonian, n_qubits)
+    assert result.eigenvectors.shape == (2**n_qubits, n_roots)
+    assert np.allclose(
+        result.energies, _exact_energies(hamiltonian, n_qubits)[:n_roots]
     )
 
 

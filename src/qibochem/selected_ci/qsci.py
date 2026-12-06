@@ -16,13 +16,41 @@ from qibo import gates, get_backend
 DEFAULT_HERMITICITY_TOL = 1e-10
 # Max. number of elements in the temporary arrays used to project the Hamiltonian
 PROJECTION_BLOCK = 2**22
-# Subspace dimension from which the iterative sparse eigensolver is used
+# Subspace dimension from which the iterative sparse eigensolver is used, if the
+# number of roots requested is at most 1% of the subspace dimension
 SPARSE_SOLVER_MIN_DIM = 1000
 
 
 @dataclass(frozen=True)
 class QSCIConfig:
-    """Configuration for ground-state QSCI."""
+    """
+    Configuration for ground-state QSCI.
+
+    Args:
+        r (int):
+            Maximum dimension of the subspace, i.e. the number of most frequently
+            sampled bitstrings that are kept.
+        n_roots (int | None):
+            Number of lowest-energy roots to return. Default: ``None``, which returns
+            all the roots of the subspace, and always uses the dense eigensolver. The
+            eigensolver used, and what is guaranteed about the roots returned, depends
+            on ``n_roots`` and the subspace dimension; see :class:`QSCI` for details.
+        n_shots (int | None):
+            Number of shots used to sample the circuit in :meth:`QSCI.run_from_circuit`.
+        n_electrons (int | None):
+            Total number of electrons, used for post-selection.
+        n_alpha (int | None):
+            Number of spin-up electrons (even-numbered qubits), used for
+            post-selection. Must be given together with ``n_beta``.
+        n_beta (int | None):
+            Number of spin-down electrons (odd-numbered qubits), used for
+            post-selection. Must be given together with ``n_alpha``.
+        postselect (bool):
+            If ``True``, discard the sampled bitstrings that do not have the given
+            ``n_electrons`` and/or (``n_alpha``, ``n_beta``). Default: ``False``
+        seed (int | None):
+            Seed for the Qibo backend, set before sampling the circuit.
+    """
 
     r: int
     n_roots: int | None = None
@@ -71,7 +99,14 @@ class QSCIConfig:
 
 @dataclass(frozen=True)
 class QSCIResult:
-    """Subspace diagonalization output for ground-state QSCI."""
+    """
+    Subspace diagonalization output for ground-state QSCI.
+
+    Note:
+        For subspaces with 1000 or more states, repeated copies of degenerate
+        energies may be missing from ``energies``, unless most/all of the roots were
+        requested; see :class:`QSCI` for details.
+    """
 
     energies: np.ndarray
     eigenvectors: np.ndarray
@@ -114,7 +149,15 @@ class QSCIResult:
     def degenerate_groups(
         self, atol: float = 1e-8, rtol: float = 1e-5
     ) -> list[list[int]]:
-        """Return index groups for numerically degenerate roots."""
+        """
+        Return index groups for numerically degenerate roots.
+
+        Note:
+            Only reliable if the dense eigensolver was used. The iterative sparse
+            eigensolver, used when a few roots of a subspace with 1000 or more states
+            are requested, may return only one of the roots of a degenerate energy
+            level; see :class:`QSCI` for details.
+        """
         if self.n_roots < 2:
             return []
 
@@ -135,7 +178,41 @@ class QSCIResult:
 
 
 class QSCI:
-    """Ground-state quantum-selected configuration interaction (QSCI)."""
+    """
+    Ground-state quantum-selected configuration interaction (QSCI).
+
+    The Hamiltonian is projected onto the subspace spanned by (at most) the ``r`` most
+    frequently sampled bitstrings, then diagonalized classically. The eigensolver used
+    depends on the dimension of the subspace and the number of roots requested
+    (``n_roots``):
+
+    - **Small subspaces (fewer than 1000 states), or many roots** (``n_roots`` more
+      than 1% of the subspace dimension, which includes the default
+      ``n_roots=None``): Dense eigensolver. The energies returned are exactly the
+      ``n_roots`` lowest eigenvalues of the projected Hamiltonian, with degenerate
+      energy levels repeated according to their multiplicity. The memory needed for
+      the dense matrix grows quadratically with the subspace dimension
+      (e.g. 20 GB for 50000 states).
+    - **Large subspaces (1000 states or more), and few roots** (``n_roots`` at most
+      1% of the subspace dimension): Iterative sparse eigensolver
+      (:func:`scipy.sparse.linalg.eigsh`). Every energy returned is an eigenvalue of
+      the projected Hamiltonian and the lowest one is the ground state energy, but if
+      ``n_roots > 1``, repeated copies of a degenerate energy level may be skipped in
+      favour of higher energy levels. Hence, the energies are not guaranteed to be
+      the ``n_roots`` lowest eigenvalues counted with their multiplicity, the index of
+      an excited state may change with ``r`` or ``n_roots``, and
+      :meth:`QSCIResult.degenerate_groups` cannot be relied on. If excited states
+      are of interest, request a few more roots than needed, and identify the states
+      by their energies instead of their index.
+
+    Args:
+        qubit_hamiltonian (:class:`openfermion.QubitOperator`):
+            Hamiltonian of interest.
+        n_qubits (int):
+            Number of qubits, i.e. the length of the sampled bitstrings.
+        config (:class:`QSCIConfig`):
+            Configuration for QSCI.
+    """
 
     def __init__(
         self, qubit_hamiltonian: QubitOperator, n_qubits: int, config: QSCIConfig
@@ -226,15 +303,17 @@ class QSCI:
 
         dim = len(selected)
         n_roots = dim if self.config.n_roots is None else min(self.config.n_roots, dim)
-        if n_roots == 1 and dim >= SPARSE_SOLVER_MIN_DIM:
-            # Ground state of a large subspace: iterative solver on the sparse matrix.
-            # Not used for more roots, as it can miss degenerate eigenvalues.
+        if dim >= SPARSE_SOLVER_MIN_DIM and 100 * n_roots <= dim:
+            # Few roots of a large subspace: iterative solver on the sparse matrix.
+            # May skip repeated copies of degenerate eigenvalues (see QSCI docstring)
             eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
                 projected_hamiltonian,
-                k=1,
+                k=n_roots,
                 which="SA",
                 v0=np.random.default_rng(0).random(dim),  # Deterministic start
             )
+            order = np.argsort(eigenvalues)
+            eigenvalues, eigenvectors = eigenvalues[order], eigenvectors[:, order]
         elif n_roots < dim:
             # Faster than a full diagonalization when only a few roots are needed
             eigenvalues, eigenvectors = scipy.linalg.eigh(
