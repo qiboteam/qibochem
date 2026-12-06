@@ -8,7 +8,6 @@ from qibo import gates, models
 from qibochem.selected_ci.qsci import (
     QSCI,
     QSCIConfig,
-    _apply_pauli_term,
     _project_hamiltonian_subspace,
     _validate_and_copy_counts,
     qsci_ground_state,
@@ -304,6 +303,9 @@ def test_qsci_constructor_validations_raise():
     with pytest.raises(ValueError):
         QSCI(QubitOperator("Z0"), n_qubits=0, config=QSCIConfig(r=1))
 
+    with pytest.raises(ValueError, match="acts on 3 qubits"):
+        QSCI(QubitOperator("Z0 X2"), n_qubits=2, config=QSCIConfig(r=1))
+
 
 def test_postselect_can_empty_counts_and_raise():
     hamiltonian = _test_hamiltonian()
@@ -344,9 +346,18 @@ def test_validate_counts_ignores_nonpositive_values():
     assert counts == {"10": 5}
 
 
-def test_apply_pauli_term_invalid_operator_raises():
-    with pytest.raises(ValueError, match="Unsupported Pauli operator"):
-        _apply_pauli_term(((0, "A"),), "0")
+def test_projected_matrix_matches_full_matrix():
+    hamiltonian = (
+        0.1 * QubitOperator(())
+        + 0.3 * QubitOperator("Y0 Z1 X2")
+        + 0.5 * QubitOperator("X0 Y1")
+        + 0.2 * QubitOperator("Y2")
+        - 0.7 * QubitOperator("Z0 Z2")
+    )
+    basis = [f"{i:03b}" for i in range(8)]
+
+    projected = _project_hamiltonian_subspace(hamiltonian, basis)
+    assert np.allclose(projected, get_sparse_operator(hamiltonian, 3).toarray())
 
 
 def test_degenerate_groups_single_root_returns_empty_list():

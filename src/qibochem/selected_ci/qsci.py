@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import warnings
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from openfermion import QubitOperator
-from qibo import gates
+import scipy.linalg
+from openfermion import QubitOperator, count_qubits
+from qibo import gates, get_backend
 
 DEFAULT_HERMITICITY_TOL = 1e-10
 
@@ -29,32 +30,38 @@ class QSCIConfig:
 
     def __post_init__(self):
         if self.r <= 0:
-            raise ValueError("`r` must be a positive integer.")
+            msg = "`r` must be a positive integer."
+            raise ValueError(msg)
         if self.n_roots is not None and (self.n_roots <= 0 or self.n_roots > self.r):
-            raise ValueError(
-                "`n_roots` must be a positive integer and cannot exceed `r`."
-            )
+            msg = "`n_roots` must be a positive integer and cannot exceed `r`."
+            raise ValueError(msg)
         if self.n_shots is not None and self.n_shots <= 0:
-            raise ValueError("`n_shots` must be a positive integer when provided.")
+            msg = "`n_shots` must be a positive integer when provided."
+            raise ValueError(msg)
         if self.n_electrons is not None and self.n_electrons < 0:
-            raise ValueError("`n_electrons` must be non-negative when provided.")
+            msg = "`n_electrons` must be non-negative when provided."
+            raise ValueError(msg)
         if (self.n_alpha is None) != (self.n_beta is None):
-            raise ValueError(
-                "`n_alpha` and `n_beta` must either both be set or both be None."
-            )
+            msg = "`n_alpha` and `n_beta` must either both be set or both be None."
+            raise ValueError(msg)
         if self.n_alpha is not None and self.n_alpha < 0:
-            raise ValueError("`n_alpha` must be non-negative when provided.")
+            msg = "`n_alpha` must be non-negative when provided."
+            raise ValueError(msg)
         if self.n_beta is not None and self.n_beta < 0:
-            raise ValueError("`n_beta` must be non-negative when provided.")
-        if self.n_alpha is not None and self.n_electrons is not None:
-            if self.n_alpha + self.n_beta != self.n_electrons:
-                raise ValueError(
-                    "`n_alpha + n_beta` must match `n_electrons` when all are provided."
-                )
+            msg = "`n_beta` must be non-negative when provided."
+            raise ValueError(msg)
+        if (
+            self.n_alpha is not None
+            and self.n_electrons is not None
+            and self.n_alpha + self.n_beta != self.n_electrons
+        ):
+            msg = "`n_alpha + n_beta` must match `n_electrons` when all are provided."
+            raise ValueError(msg)
         if self.postselect and self.n_electrons is None and self.n_alpha is None:
-            raise ValueError(
+            msg = (
                 "`postselect=True` requires `n_electrons` and/or (`n_alpha`, `n_beta`)."
             )
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -86,7 +93,8 @@ class QSCIResult:
     def get_root(self, root_index: int) -> tuple[float, np.ndarray]:
         """Return ``(energy, coefficients)`` for the selected root index."""
         if root_index < 0 or root_index >= self.n_roots:
-            raise IndexError(f"`root_index` must be in [0, {self.n_roots - 1}].")
+            msg = f"`root_index` must be in [0, {self.n_roots - 1}]."
+            raise IndexError(msg)
         return float(np.real_if_close(self.energies[root_index])), self.eigenvectors[
             :, root_index
         ]
@@ -128,11 +136,17 @@ class QSCI:
         self, qubit_hamiltonian: QubitOperator, n_qubits: int, config: QSCIConfig
     ):
         if not isinstance(qubit_hamiltonian, QubitOperator):
-            raise TypeError(
-                "`qubit_hamiltonian` must be an `openfermion.QubitOperator`."
-            )
+            msg = "`qubit_hamiltonian` must be an `openfermion.QubitOperator`."
+            raise TypeError(msg)
         if n_qubits <= 0:
-            raise ValueError("`n_qubits` must be a positive integer.")
+            msg = "`n_qubits` must be a positive integer."
+            raise ValueError(msg)
+        if count_qubits(qubit_hamiltonian) > n_qubits:
+            msg = (
+                f"`qubit_hamiltonian` acts on {count_qubits(qubit_hamiltonian)} qubits,"
+                f" but n_qubits={n_qubits}."
+            )
+            raise ValueError(msg)
         self.qubit_hamiltonian = qubit_hamiltonian
         self.n_qubits = n_qubits
         self.config = config
@@ -144,22 +158,24 @@ class QSCI:
         return self._run_from_counts(counts, n_shots_used=len(samples))
 
     def run_from_circuit(self, circuit: Any, n_shots: int | None = None) -> QSCIResult:
-        """Run ground-state QSCI by sampling a Qibo circuit in the computational basis."""
+        """
+        Run ground-state QSCI by sampling a Qibo circuit in the computational basis.
+        """
 
         nshots = self.config.n_shots if n_shots is None else n_shots
         if nshots is None or nshots <= 0:
-            raise ValueError(
-                "`n_shots` must be provided either in config or method call."
-            )
+            msg = "`n_shots` must be provided either in config or method call."
+            raise ValueError(msg)
 
         sampled_circuit = circuit.copy()
         circuit_nqubits = getattr(sampled_circuit, "nqubits", None)
         if circuit_nqubits is not None:
             if circuit_nqubits < self.n_qubits:
-                raise ValueError(
+                msg = (
                     f"Circuit has fewer qubits than required by QSCI: "
                     f"circuit.nqubits={circuit_nqubits}, n_qubits={self.n_qubits}."
                 )
+                raise ValueError(msg)
             if circuit_nqubits > self.n_qubits:
                 warnings.warn(
                     (
@@ -174,14 +190,8 @@ class QSCI:
             sampled_circuit.add(gates.M(*range(self.n_qubits)))
 
         if self.config.seed is not None:
-            random_state = np.random.get_state()
-            np.random.seed(self.config.seed)
-            try:
-                frequencies = sampled_circuit(nshots=nshots).frequencies(binary=True)
-            finally:
-                np.random.set_state(random_state)
-        else:
-            frequencies = sampled_circuit(nshots=nshots).frequencies(binary=True)
+            get_backend().set_seed(self.config.seed)
+        frequencies = sampled_circuit(nshots=nshots).frequencies(binary=True)
 
         counts = _validate_and_copy_counts(
             dict(frequencies), self.n_qubits, allow_truncation=True
@@ -199,21 +209,28 @@ class QSCI:
             )
 
         if not working_counts:
-            raise ValueError(
+            msg = (
                 "No valid bitstrings available after applying selection/post-selection."
             )
+            raise ValueError(msg)
 
         selected = _select_top_r(working_counts, self.config.r)
         projected_hamiltonian = _project_hamiltonian_subspace(
             self.qubit_hamiltonian, selected
         )
 
-        eigenvalues, eigenvectors = np.linalg.eigh(projected_hamiltonian)
         n_roots = (
             len(selected)
             if self.config.n_roots is None
             else min(self.config.n_roots, len(selected))
         )
+        if n_roots < len(selected):
+            # Faster than a full diagonalization when only a few roots are needed
+            eigenvalues, eigenvectors = scipy.linalg.eigh(
+                projected_hamiltonian, subset_by_index=(0, n_roots - 1)
+            )
+        else:
+            eigenvalues, eigenvectors = np.linalg.eigh(projected_hamiltonian)
         energies = np.real_if_close(eigenvalues[:n_roots])
         root_vectors = eigenvectors[:, :n_roots]
 
@@ -238,12 +255,14 @@ def qsci_ground_state(
     """One-shot convenience wrapper for ground-state QSCI."""
 
     if config is not None and config_kwargs:
-        raise ValueError("Pass either `config` or `config_kwargs`, but not both.")
+        msg = "Pass either `config` or `config_kwargs`, but not both."
+        raise ValueError(msg)
     if config is None:
         config = QSCIConfig(**config_kwargs)
 
     if (samples is None) == (circuit is None):
-        raise ValueError("Provide exactly one of `samples` or `circuit`.")
+        msg = "Provide exactly one of `samples` or `circuit`."
+        raise ValueError(msg)
 
     runner = QSCI(qubit_hamiltonian=qubit_hamiltonian, n_qubits=n_qubits, config=config)
     if samples is not None:
@@ -253,7 +272,8 @@ def qsci_ground_state(
 
 def _count_samples(samples: list[str], n_qubits: int) -> dict[str, int]:
     if not samples:
-        raise ValueError("`samples` must contain at least one bitstring.")
+        msg = "`samples` must contain at least one bitstring."
+        raise ValueError(msg)
     counts = Counter(samples)
     return _validate_and_copy_counts(dict(counts), n_qubits)
 
@@ -271,7 +291,8 @@ def _validate_and_copy_counts(
             if not warned_truncation:
                 warnings.warn(
                     (
-                        "Measured bitstrings are longer than `n_qubits`; truncating to the first `n_qubits` bits."
+                        "Measured bitstrings are longer than `n_qubits`; "
+                        "truncating to the first `n_qubits` bits."
                     ),
                     UserWarning,
                     stacklevel=2,
@@ -288,11 +309,14 @@ def _validate_and_copy_counts(
 
 def _validate_bitstring(bitstring: str, n_qubits: int):
     if len(bitstring) != n_qubits:
-        raise ValueError(
-            f"Invalid bitstring length: expected {n_qubits}, got {len(bitstring)} ({bitstring})."
+        msg = (
+            f"Invalid bitstring length: expected {n_qubits}, got {len(bitstring)}"
+            f" ({bitstring})."
         )
-    if any(bit not in {"0", "1"} for bit in bitstring):
-        raise ValueError(f"Bitstring must contain only 0/1 characters ({bitstring}).")
+        raise ValueError(msg)
+    if bitstring.strip("01"):
+        msg = f"Bitstring must contain only 0/1 characters ({bitstring})."
+        raise ValueError(msg)
 
 
 def _postselect_counts(
@@ -316,9 +340,7 @@ def _postselect_counts(
 def _spin_resolved_popcount(bitstring: str) -> tuple[int, int]:
     """Returns (n_alpha, n_beta) assuming interleaved spin-orbital indexing."""
 
-    n_alpha = sum(int(bitstring[i]) for i in range(0, len(bitstring), 2))
-    n_beta = sum(int(bitstring[i]) for i in range(1, len(bitstring), 2))
-    return n_alpha, n_beta
+    return bitstring[::2].count("1"), bitstring[1::2].count("1")
 
 
 def _select_top_r(counts: dict[str, int], r: int) -> list[str]:
@@ -331,14 +353,25 @@ def _project_hamiltonian_subspace(
 ) -> np.ndarray:
     dim = len(basis_bitstrings)
     matrix = np.zeros((dim, dim), dtype=complex)
-    basis_index = {bitstring: idx for idx, bitstring in enumerate(basis_bitstrings)}
+    # Reversed, so that bit `q` of each integer corresponds to qubit `q`
+    kets = [int(bitstring[::-1], 2) for bitstring in basis_bitstrings]
+    basis_index = {ket: idx for idx, ket in enumerate(kets)}
 
-    for col, ket in enumerate(basis_bitstrings):
-        for pauli_term, coeff in qubit_hamiltonian.terms.items():
-            bra, phase = _apply_pauli_term(pauli_term, ket)
-            row = basis_index.get(bra)
+    # Group the Pauli terms by the bits they flip, so that each connected determinant
+    # is looked up only once per ket, instead of once per Pauli term.
+    terms_by_flip = defaultdict(list)
+    for pauli_term, coeff in qubit_hamiltonian.terms.items():
+        flip, sign, phase = _pauli_term_masks(pauli_term)
+        terms_by_flip[flip].append((sign, coeff * phase))
+
+    for col, ket in enumerate(kets):
+        for flip, terms in terms_by_flip.items():
+            row = basis_index.get(ket ^ flip)
             if row is not None:
-                matrix[row, col] += coeff * phase
+                matrix[row, col] = sum(
+                    -coeff if (ket & sign).bit_count() % 2 else coeff
+                    for sign, coeff in terms
+                )
 
     hermitian_deviation = (
         np.max(np.abs(matrix - matrix.conj().T)) if matrix.size else 0.0
@@ -360,24 +393,20 @@ def _project_hamiltonian_subspace(
     return matrix
 
 
-def _apply_pauli_term(
-    pauli_term: tuple[tuple[int, str], ...], bitstring: str
-) -> tuple[str, complex]:
-    bits = list(bitstring)
-    phase = 1.0 + 0.0j
-
+def _pauli_term_masks(
+    pauli_term: tuple[tuple[int, str], ...],
+) -> tuple[int, int, complex]:
+    """
+    Returns ``(flip, sign, phase)`` such that P|x> = phase * (-1)^|x & sign| |x ^ flip>,
+    where bit ``q`` of the integer ``x`` is the state of qubit ``q``. (Y = iXZ)
+    """
+    flip = sign = 0
+    phase = 1.0
     for qubit, operator in pauli_term:
-        bit = bits[qubit]
-        if operator == "X":
-            bits[qubit] = "1" if bit == "0" else "0"
-        elif operator == "Y":
-            phase *= 1.0j if bit == "0" else -1.0j
-            bits[qubit] = "1" if bit == "0" else "0"
-        elif operator == "Z":
-            phase *= 1.0 if bit == "0" else -1.0
-        else:
-            raise ValueError(
-                f"Unsupported Pauli operator `{operator}` in term `{pauli_term}`."
-            )
-
-    return "".join(bits), phase
+        if operator != "Z":
+            flip |= 1 << qubit
+        if operator != "X":
+            sign |= 1 << qubit
+        if operator == "Y":
+            phase *= 1.0j
+    return flip, sign, phase
