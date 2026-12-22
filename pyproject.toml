@@ -60,8 +60,11 @@ test-docs = "make -C doc doctest"
 [tool.ruff]
 target-version = "py311"
 line-length = 88
-# Exclude symlinked notebook
-extend-exclude = ["doc/source/tutorials/excited_states.ipynb"]
+# Exclude symlinked notebooks
+extend-exclude = [
+  "doc/source/tutorials/excited_states.ipynb",
+  "doc/source/tutorials/qsci_ground_state.ipynb",
+]
 
 [tool.ruff.lint]
 select = [
